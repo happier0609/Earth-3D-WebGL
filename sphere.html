@@ -1,0 +1,328 @@
+<!doctype html>
+<html lang="ko">
+  <head>
+    <meta charset="UTF-8" />
+    <title>지구 3D 모델링 WebGL</title>
+    <style>
+      body {
+        margin: 0;
+        overflow: hidden;
+        background: #111;
+      }
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="glCanvas"></canvas>
+
+    <script src="height.js"></script>
+
+    <script>
+      console.log(HEIGHT.length, HEIGHT[0]);
+      const canvas = document.getElementById("glCanvas");
+      const gl = canvas.getContext("webgl");
+
+      // 1. 셰이더, 조명 효과
+      const vsSource = `
+  attribute vec4 aPosition;
+  attribute vec3 aNormal;
+  attribute float aHeight;
+
+  uniform mat4 uModelViewMatrix;
+  uniform mat4 uProjectionMatrix;
+
+  varying highp vec3 vNormal;
+  varying float vHeight;
+  
+  void main() {
+    gl_Position = uProjectionMatrix * uModelViewMatrix * aPosition;
+    vNormal = mat3(uModelViewMatrix) * aNormal;
+    vHeight = aHeight;
+  }
+`;
+
+      const fsSource = `
+  precision mediump float;
+  varying highp vec3 vNormal;
+  varying float vHeight;
+  uniform vec3 uLightDir;
+  void main() {
+      vec3 lightDir = normalize(uLightDir);
+      float diff = max(dot(normalize(vNormal), lightDir), 0.15);
+
+    vec3 baseColor = mix(vec3(0.02, 0.10, 0.35), vec3(0.10, 0.40, 0.90), smoothstep(0.0, 0.42, vHeight)); // 바다
+    vec3 landColor = mix(vec3(0.20, 0.60, 0.20), vec3(0.55, 0.40, 0.25), smoothstep(0.50, 0.70, vHeight)); // 초록→갈색
+    landColor = mix(landColor, vec3(1.0), smoothstep(0.80, 0.90, vHeight)); // 흰색
+    baseColor = mix(baseColor, landColor, smoothstep(0.40, 0.44, vHeight)); // 바다/육지 경계
+
+    gl_FragColor = vec4(baseColor * diff, 1.0);
+  }
+`;
+
+      // 셰이더 컴파일 및 프로그램 링크 함수
+      function initShaderProgram(gl, vsSource, fsSource) {
+        const loadShader = (type, source) => {
+          const shader = gl.createShader(type);
+          gl.shaderSource(shader, source);
+          gl.compileShader(shader);
+
+          if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+            console.error(gl.getShaderInfoLog(shader));
+          }
+          return shader;
+        };
+        const vertexShader = loadShader(gl.VERTEX_SHADER, vsSource);
+        const fragmentShader = loadShader(gl.FRAGMENT_SHADER, fsSource);
+        const shaderProgram = gl.createProgram();
+        gl.attachShader(shaderProgram, vertexShader);
+        gl.attachShader(shaderProgram, fragmentShader);
+        gl.linkProgram(shaderProgram);
+        return shaderProgram;
+      }
+
+      const shaderProgram = initShaderProgram(gl, vsSource, fsSource);
+      const programInfo = {
+        program: shaderProgram,
+        attribLocations: {
+          position: gl.getAttribLocation(shaderProgram, "aPosition"),
+          normal: gl.getAttribLocation(shaderProgram, "aNormal"),
+          height: gl.getAttribLocation(shaderProgram, "aHeight"),
+        },
+        uniformLocations: {
+          projectionMatrix: gl.getUniformLocation(
+            shaderProgram,
+            "uProjectionMatrix",
+          ),
+          modelViewMatrix: gl.getUniformLocation(
+            shaderProgram,
+            "uModelViewMatrix",
+          ),
+          lightDir: gl.getUniformLocation(shaderProgram, "uLightDir"),
+        },
+      };
+
+      // 2. 구의 정점과 인덱스를 생성하는 함수
+      function createSphereData(radius, latBands, longBands) {
+        const positions = [];
+        const normals = [];
+        const indices = [];
+        const heights = [];
+
+        for (let lat = 0; lat <= latBands; lat++) {
+          const theta = (lat * Math.PI) / latBands;
+          const sinTheta = Math.sin(theta);
+          const cosTheta = Math.cos(theta);
+
+          for (let long = 0; long <= longBands; long++) {
+            const k = 0.1;
+
+            const phi = (long * 2 * Math.PI) / longBands;
+            const sinPhi = Math.sin(phi);
+            const cosPhi = Math.cos(phi);
+
+            const row = Math.round((lat / latBands) * 127);
+            const col = Math.round((long / longBands) * 255);
+            const h = HEIGHT[row * 256 + col] / 255;
+
+            const x = cosPhi * sinTheta;
+            const y = cosTheta;
+            const z = -sinPhi * sinTheta;
+
+            const r = radius * (1 + k * h);
+            normals.push(x, y, z);
+            positions.push(r * x, r * y, r * z);
+            heights.push(h);
+          }
+        }
+
+        for (let lat = 0; lat < latBands; lat++) {
+          for (let long = 0; long < longBands; long++) {
+            const first = lat * (longBands + 1) + long;
+            const second = first + longBands + 1;
+
+            indices.push(first, second, first + 1);
+            indices.push(second, second + 1, first + 1);
+          }
+        }
+
+        return { positions, normals, indices, heights };
+      }
+
+      // 구 생성
+      const sphere = createSphereData(1.0, 128, 256);
+
+      // 3. 버퍼 초기화
+      const positionBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array(sphere.positions),
+        gl.STATIC_DRAW,
+      );
+
+      const normalBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array(sphere.normals),
+        gl.STATIC_DRAW,
+      );
+
+      const heightBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, heightBuffer);
+      gl.bufferData(
+        gl.ARRAY_BUFFER,
+        new Float32Array(sphere.heights),
+        gl.STATIC_DRAW,
+      );
+
+      const indexBuffer = gl.createBuffer();
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+      gl.bufferData(
+        gl.ELEMENT_ARRAY_BUFFER,
+        new Uint16Array(sphere.indices),
+        gl.STATIC_DRAW,
+      );
+
+      // 4. 행렬 계산 (원근 투영, 회전)
+      function getProjectionMatrix(fov, aspect, near, far) {
+        const f = 1.0 / Math.tan(fov / 2);
+        const nf = 1 / (near - far);
+        return new Float32Array([
+          f / aspect,
+          0,
+          0,
+          0,
+          0,
+          f,
+          0,
+          0,
+          0,
+          0,
+          (far + near) * nf,
+          -1,
+          0,
+          0,
+          2 * far * near * nf,
+          0,
+        ]);
+      }
+
+      function getModelViewMatrix(angleY) {
+        const c = Math.cos(angleY);
+        const s = Math.sin(angleY);
+        
+        return new Float32Array([
+          c,
+          0,
+          -s,
+          0,
+          0,
+          1,
+          0,
+          0,
+          s,
+          0,
+          c,
+          0,
+          0,
+          0,
+          -3.5,
+          1,
+        ]);
+      }
+
+      // 5. 렌더링 루프
+      let rotation = 0;
+      let lightAngle = 0;
+      function render() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        gl.viewport(0, 0, canvas.width, canvas.height);
+
+        gl.clearColor(0.08, 0.08, 0.1, 1.0);
+        gl.enable(gl.DEPTH_TEST);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        const projectionMatrix = getProjectionMatrix(
+          (45 * Math.PI) / 180,
+          canvas.width / canvas.height,
+          0.1,
+          100.0,
+        );
+        const modelViewMatrix = getModelViewMatrix(rotation);
+
+        gl.useProgram(programInfo.program);
+
+        // 정점 위치 연결
+        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+        gl.vertexAttribPointer(
+          programInfo.attribLocations.position,
+          3,
+          gl.FLOAT,
+          false,
+          0,
+          0,
+        );
+        gl.enableVertexAttribArray(programInfo.attribLocations.position);
+
+        // 법선 벡터 연결
+        gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
+        gl.vertexAttribPointer(
+          programInfo.attribLocations.normal,
+          3,
+          gl.FLOAT,
+          false,
+          0,
+          0,
+        );
+        gl.enableVertexAttribArray(programInfo.attribLocations.normal);
+
+        gl.bindBuffer(gl.ARRAY_BUFFER, heightBuffer);
+        gl.vertexAttribPointer(
+          programInfo.attribLocations.height,
+          1,
+          gl.FLOAT,
+          false,
+          0,
+          0,
+        );
+        gl.enableVertexAttribArray(programInfo.attribLocations.height);
+
+        // 인덱스 연결 및 그리기
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+        gl.uniformMatrix4fv(
+          programInfo.uniformLocations.projectionMatrix,
+          false,
+          projectionMatrix,
+        );
+        gl.uniformMatrix4fv(
+          programInfo.uniformLocations.modelViewMatrix,
+          false,
+          modelViewMatrix,
+        );
+
+        const lx = Math.cos(lightAngle);
+        const lz = Math.sin(lightAngle);
+        gl.uniform3fv(programInfo.uniformLocations.lightDir, [lx, 0.3, lz]);
+        lightAngle += 0.005;
+
+        gl.drawElements(
+          gl.TRIANGLES,
+          sphere.indices.length,
+          gl.UNSIGNED_SHORT,
+          0,
+        );
+
+        rotation += 0.01;
+        requestAnimationFrame(render);
+      }
+
+      requestAnimationFrame(render);
+    </script>
+  </body>
+</html>
